@@ -44,6 +44,13 @@ final class ManagerModel: ObservableObject {
         refreshDockState()
     }
 
+    /// In-memory folders for rendering screenshots; nothing is read from or saved to disk.
+    init(demo: [DockFolder], selection: UUID?) {
+        folders = demo
+        self.selection = selection
+        inDock = Set(demo.map(\.id))
+    }
+
     func folder(_ id: UUID) -> DockFolder? {
         folders.first { $0.id == id }
     }

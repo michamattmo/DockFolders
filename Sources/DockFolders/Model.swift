@@ -76,6 +76,12 @@ enum AppInfo {
         return icon
     }
 
+    /// A bitmap of the icon at an exact pixel size, so SwiftUI never scales up a small representation.
+    static func bitmapIcon(for path: String, pixels: Int) -> CGImage? {
+        var rect = NSRect(x: 0, y: 0, width: pixels, height: pixels)
+        return icon(for: path).cgImage(forProposedRect: &rect, context: nil, hints: nil)
+    }
+
     static func exists(_ path: String) -> Bool {
         FileManager.default.fileExists(atPath: path)
     }

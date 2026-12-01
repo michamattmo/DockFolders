@@ -171,8 +171,11 @@ struct FolderPopover: View {
     let anchor: UnitPoint
     let onLaunch: (String) -> Void
     let onEdit: () -> Void
+    /// Offscreen rendering (README screenshots) can't draw the window blur or run the intro animation.
+    var forScreenshot = false
 
     @State private var appeared = false
+    private var visible: Bool { appeared || forScreenshot }
 
     private var columns: Int {
         apps.count <= 3 ? max(apps.count, 1) : Int(Double(apps.count).squareRoot().rounded(.up))
@@ -217,15 +220,23 @@ struct FolderPopover: View {
         }
         .padding(14)
         .background(
-            VisualEffect()
-                .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
+            Group {
+                if forScreenshot {
+                    RoundedRectangle(cornerRadius: 22, style: .continuous)
+                        .fill(Color(white: 0.97).opacity(0.9))
+                        .shadow(color: .black.opacity(0.25), radius: 24, y: 10)
+                } else {
+                    VisualEffect()
+                        .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
+                }
+            }
         )
         .overlay(
             RoundedRectangle(cornerRadius: 22, style: .continuous)
                 .strokeBorder(Color.white.opacity(0.18), lineWidth: 1)
         )
-        .scaleEffect(appeared ? 1 : 0.88, anchor: anchor)
-        .opacity(appeared ? 1 : 0)
+        .scaleEffect(visible ? 1 : 0.88, anchor: anchor)
+        .opacity(visible ? 1 : 0)
         .onAppear {
             withAnimation(.spring(response: 0.26, dampingFraction: 0.82)) { appeared = true }
         }
@@ -238,9 +249,16 @@ private struct AppTile: View {
     let onLaunch: (String) -> Void
     @State private var hovering = false
 
+    private var iconImage: Image {
+        if let bitmap = AppInfo.bitmapIcon(for: path, pixels: 256) {
+            return Image(decorative: bitmap, scale: 4)
+        }
+        return Image(nsImage: AppInfo.icon(for: path))
+    }
+
     var body: some View {
         VStack(spacing: 5) {
-            Image(nsImage: AppInfo.icon(for: path))
+            iconImage
                 .resizable()
                 .interpolation(.high)
                 .frame(width: 64, height: 64)

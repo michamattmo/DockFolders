@@ -2,6 +2,8 @@
 
 iOS-style app folders for the macOS Dock. Make a folder, add apps, click **Add to Dock**. Clicking the folder in the Dock opens a grid of its apps right above the tile.
 
+![A Dock Folders folder open above its Dock tile](docs/popup.jpg)
+
 ## Install
 
 There's no download: you build the app on your own Mac. It takes about a minute.
@@ -37,6 +39,8 @@ Open **Dock Folders** from `/Applications` or Spotlight. Because you built it yo
 2. Drag apps into the window from Finder or the Dock, or click **Add Apps…**.
 3. Click **Add to Dock**. The Dock restarts briefly and the folder appears to the right of your apps.
 
+<img src="docs/editor.png" alt="Editing a folder in Dock Folders" width="550">
+
 Later, you can also drop an app from Finder straight onto a folder in the Dock. Click **Update Dock Icon** in Dock Folders afterwards to refresh the folder's icon.
 
 ### Updating
@@ -61,3 +65,5 @@ Then open Dock Folders and choose **File → Rebuild All Dock Folders** (⇧⌘R
 - **Add to Dock** turns each folder into a small launcher app in `~/Applications/Dock Folders/`. The launcher is a copy of this app with its own bundle ID, name and a generated 3×3 icon. It is signed ad-hoc and added to the Dock's `persistent-apps` (the Dock restarts briefly).
 - When you click a launcher, it reads the folder's apps, shows the popup, opens the app you pick and quits. Changes to the app list show up right away. Changing the name, colour or the first 9 apps needs **Update Dock Icon**.
 - Esc, clicking outside the popup or clicking the Dock tile again closes it.
+
+The screenshots in `docs/` are drawn from the app's own views with stock macOS apps: `"build/Dock Folders.app/Contents/MacOS/DockFolders" --render-screenshots docs`.

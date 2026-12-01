@@ -23,6 +23,12 @@ if arguments.count >= 2, arguments[1] == "--rebuild-all" {
     }
 }
 
+// Docs: `DockFolders --render-screenshots <dir>` draws the README images offscreen.
+if arguments.count >= 3, arguments[1] == "--render-screenshots" {
+    let ok = MainActor.assumeIsolated { Screenshots.render(to: URL(fileURLWithPath: arguments[2], isDirectory: true)) }
+    exit(ok ? 0 : 1)
+}
+
 // The same binary runs in two roles: folder launchers carry a folder ID in their Info.plist.
 if let folderID = Bundle.main.object(forInfoDictionaryKey: Installer.folderKey) as? String {
     let app = NSApplication.shared
