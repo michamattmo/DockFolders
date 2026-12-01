@@ -2,14 +2,58 @@
 
 iOS-style app folders for the macOS Dock. Make a folder, add apps, click **Add to Dock**. Clicking the folder in the Dock opens a grid of its apps right above the tile.
 
-## Build
+## Install
+
+There's no download: you build the app on your own Mac. It takes about a minute.
+
+**You need:** macOS 13 (Ventura) or later, and the Xcode command line tools. If you don't have the tools yet, this opens the installer:
 
 ```bash
-./build.sh            # builds build/Dock Folders.app
-./build.sh --install  # also copies it to /Applications
+xcode-select --install
 ```
 
-Needs the Xcode command line tools and macOS 13 or later.
+**1. Get the code**
+
+```bash
+git clone https://github.com/michamattmo/DockFolders.git
+cd DockFolders
+```
+
+**2. Build and install**
+
+```bash
+./build.sh --install
+```
+
+This builds `Dock Folders.app` and copies it to `/Applications`. (`./build.sh` without `--install` only builds it, into `build/`.)
+
+**3. Open it**
+
+Open **Dock Folders** from `/Applications` or Spotlight. Because you built it yourself, macOS opens it without a Gatekeeper warning.
+
+**4. Make your first folder**
+
+1. Press **⌘N**, give the folder a name and pick a colour.
+2. Drag apps into the window from Finder or the Dock, or click **Add Apps…**.
+3. Click **Add to Dock**. The Dock restarts briefly and the folder appears to the right of your apps.
+
+Later, you can also drop an app from Finder straight onto a folder in the Dock. Click **Update Dock Icon** in Dock Folders afterwards to refresh the folder's icon.
+
+### Updating
+
+```bash
+cd DockFolders
+git pull
+./build.sh --install
+```
+
+Then open Dock Folders and choose **File → Rebuild All Dock Folders** (⇧⌘R) so your folders in the Dock use the new version.
+
+### Uninstalling
+
+1. In Dock Folders, select each folder and click **Remove from Dock**.
+2. Delete `/Applications/Dock Folders.app`.
+3. Optionally delete your folder list: `~/Library/Application Support/DockFolders`.
 
 ## How it works
 
