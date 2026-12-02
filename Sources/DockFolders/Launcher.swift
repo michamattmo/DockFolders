@@ -1,62 +1,98 @@
 import AppKit
 import SwiftUI
 
-/// Runs when a folder is clicked in the Dock: shows the app grid next to the Dock, launches the
-/// picked app, and quits as soon as it loses focus so no running indicator stays behind.
+/// Runs when a folder is clicked in the Dock. It stays running in the background (without a
+/// Dock dot), so later clicks open the folder instantly: the popup is hidden, not quit.
 final class LauncherDelegate: NSObject, NSApplicationDelegate {
+    /// Passed when the manager pre-starts a launcher: start hidden, show nothing.
+    static let backgroundArgument = "--background"
+
     private let folderID: String
     private var window: FolderWindow?
+    private var model: PopupModel?
     private var clickMonitor: Any?
+    private var justAdded: Set<String> = []
+    private var didLaunch = false
+    private let iconQueue = DispatchQueue(label: "dockfolders.launcher.icon")
 
     init(folderID: String) {
         self.folderID = folderID
     }
 
-    private var didLaunch = false
-    private var justAdded: Set<String> = []
-    private var placement = Placement.current()
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        didLaunch = true
+        if CommandLine.arguments.contains(Self.backgroundArgument) && justAdded.isEmpty { return }
+        show()
+    }
+
+    /// Clicking the Dock tile of the running launcher toggles the folder.
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if window?.isVisible == true { dismiss() } else { show() }
+        return false
+    }
+
+    func applicationDidResignActive(_ notification: Notification) {
+        dismiss()
+    }
 
     /// Apps dropped onto the folder's Dock tile arrive here (before launch finishes on a cold start).
     func application(_ application: NSApplication, open urls: [URL]) {
-        var folders = FolderStore.load()
-        guard let index = folders.firstIndex(where: { $0.id.uuidString == folderID }) else { return }
+        guard var folder = currentFolder() else { return }
         for url in urls where url.pathExtension == "app" {
             let path = url.standardizedFileURL.path
             guard path != Bundle.main.bundleURL.standardizedFileURL.path else { continue }
             justAdded.insert(path)
-            if !folders[index].apps.contains(path) { folders[index].apps.append(path) }
+            if !folder.contains(path: path) { folder.apps.append(AppRef(path: path)) }
         }
-        FolderStore.save(folders)
-        if didLaunch { showFolder() }
+        save(folder)
+        if didLaunch { show() }
     }
 
-    private func showFolder() {
-        let folder = FolderStore.load().first { $0.id.uuidString == folderID }
-        let apps = folder?.apps.filter(AppInfo.exists) ?? []
+    // MARK: Showing and hiding
 
-        let view = FolderPopover(
+    private func currentFolder() -> DockFolder? {
+        FolderStore.load().first { $0.id.uuidString == folderID }
+    }
+
+    private func save(_ folder: DockFolder) {
+        var folders = FolderStore.load()
+        guard let index = folders.firstIndex(where: { $0.id == folder.id }) else { return }
+        folders[index] = folder
+        FolderStore.save(folders)
+        refreshOwnIcon(folder)
+    }
+
+    /// Rebuilds this launcher's icon in place after a drop or removal; no Dock restart needed.
+    private func refreshOwnIcon(_ folder: DockFolder) {
+        guard Installer.needsUpdate(folder), !Installer.needsRename(folder) else { return }
+        iconQueue.async { try? Installer.install(folder, fromLauncher: true) }
+    }
+
+    private func show() {
+        let folder = currentFolder()
+        let placement = Placement.current()
+        let model = PopupModel(
             name: folder?.name ?? "Folder not found",
-            apps: apps,
-            highlighted: justAdded,
-            anchor: placement.anchor,
-            onLaunch: { [weak self] path in self?.launch(path) },
-            onEdit: { [weak self] in self?.openManager() }
+            refs: folder?.apps ?? [],
+            highlighted: justAdded
         )
-        let hosting = NSHostingView(rootView: view)
+        model.onLaunch = { [weak self] item in self?.launch(item) }
+        model.onEdit = { [weak self] in self?.openManager() }
+        model.onRemove = { [weak self] item in self?.remove(item) }
+        model.onDismiss = { [weak self] in self?.dismiss() }
+        self.model = model
+
+        let hosting = NSHostingView(rootView: FolderPopover(model: model, anchor: placement.anchor))
         let size = hosting.fittingSize
+        hosting.sizingOptions = []  // measured first; then keep the size fixed while filtering
         hosting.frame = NSRect(origin: .zero, size: size)
 
         window?.orderOut(nil)
         let window = FolderWindow(contentRect: NSRect(origin: placement.origin(for: size), size: size))
         window.contentView = hosting
+        window.onKey = { [weak model] event in model?.handle(event) ?? false }
         window.makeKeyAndOrderFront(nil)
         self.window = window
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { window.invalidateShadow() }
-    }
-
-    func applicationDidFinishLaunching(_ notification: Notification) {
-        didLaunch = true
-        showFolder()
 
         if #available(macOS 14.0, *) {
             NSApp.activate()
@@ -65,43 +101,52 @@ final class LauncherDelegate: NSObject, NSApplicationDelegate {
         }
 
         // Safety net in case activation is refused: any click in another app closes the folder.
-        clickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { _ in
-            NSApp.terminate(nil)
+        if clickMonitor == nil {
+            clickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
+                self?.dismiss()
+            }
         }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { window.invalidateShadow() }
     }
 
-    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        // Clicking the Dock tile again closes the folder, like toggling a stack.
-        NSApp.terminate(nil)
-        return false
-    }
-
-    func applicationDidResignActive(_ notification: Notification) {
-        NSApp.terminate(nil)
-    }
-
-    private func launch(_ path: String) {
+    private func dismiss() {
+        guard window != nil else { return }
         window?.orderOut(nil)
+        window = nil
+        model = nil
+        justAdded = []
+        if let clickMonitor { NSEvent.removeMonitor(clickMonitor) }
+        clickMonitor = nil
+        NSApp.hide(nil)  // hands focus back to the previous app
+    }
+
+    // MARK: Actions
+
+    private func launch(_ item: PopupModel.Item) {
+        dismiss()
         let configuration = NSWorkspace.OpenConfiguration()
         configuration.activates = true
-        NSWorkspace.shared.openApplication(at: URL(fileURLWithPath: path), configuration: configuration) { _, _ in
-            DispatchQueue.main.async { NSApp.terminate(nil) }
-        }
+        NSWorkspace.shared.openApplication(at: URL(fileURLWithPath: item.path), configuration: configuration)
+    }
+
+    private func remove(_ item: PopupModel.Item) {
+        guard var folder = currentFolder() else { return }
+        folder.apps.removeAll { $0 == item.ref }
+        save(folder)
+        show()
     }
 
     private func openManager() {
-        window?.orderOut(nil)
-        guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: Installer.managerBundleID) else {
-            NSApp.terminate(nil)
-            return
-        }
-        NSWorkspace.shared.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration()) { _, _ in
-            DispatchQueue.main.async { NSApp.terminate(nil) }
-        }
+        dismiss()
+        guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: Installer.managerBundleID) else { return }
+        NSWorkspace.shared.openApplication(at: url, configuration: NSWorkspace.OpenConfiguration())
     }
 }
 
 final class FolderWindow: NSWindow {
+    /// Key handler; returns true when the key was used.
+    var onKey: ((NSEvent) -> Bool)?
+
     init(contentRect: NSRect) {
         super.init(contentRect: contentRect, styleMask: [.borderless], backing: .buffered, defer: false)
         isOpaque = false
@@ -115,11 +160,96 @@ final class FolderWindow: NSWindow {
     override var canBecomeKey: Bool { true }
 
     override func keyDown(with event: NSEvent) {
-        if event.keyCode == 53 { NSApp.terminate(nil) } else { super.keyDown(with: event) }
+        if onKey?(event) != true { super.keyDown(with: event) }
+    }
+}
+
+/// State of an open folder popup, including type-to-filter and keyboard selection.
+final class PopupModel: ObservableObject {
+    struct Item: Identifiable, Hashable {
+        let ref: AppRef
+        let path: String
+        let name: String
+        var id: String { path }
     }
 
-    override func cancelOperation(_ sender: Any?) {
-        NSApp.terminate(nil)
+    let name: String
+    let items: [Item]
+    let highlighted: Set<String>
+    /// Grid shape for the full list, so the popup keeps its size while filtering.
+    let columns: Int
+    let rows: Int
+    let runningIDs: Set<String>
+
+    @Published var query = "" {
+        didSet { selection = filtered.isEmpty ? nil : 0 }
+    }
+    @Published var selection: Int?
+
+    var onLaunch: (Item) -> Void = { _ in }
+    var onEdit: () -> Void = {}
+    var onRemove: (Item) -> Void = { _ in }
+    var onDismiss: () -> Void = {}
+
+    init(name: String, refs: [AppRef], highlighted: Set<String> = []) {
+        self.name = name
+        self.items = refs.compactMap { ref in
+            ref.resolvedPath.map { Item(ref: ref, path: $0, name: AppInfo.name(for: $0)) }
+        }
+        self.highlighted = highlighted
+        let count = max(items.count, 1)
+        columns = count <= 3 ? count : Int(Double(count).squareRoot().rounded(.up))
+        rows = Int((Double(count) / Double(columns)).rounded(.up))
+        runningIDs = Set(NSWorkspace.shared.runningApplications.compactMap(\.bundleIdentifier))
+    }
+
+    var filtered: [Item] {
+        guard !query.isEmpty else { return items }
+        return items.filter { $0.name.range(of: query, options: [.caseInsensitive, .diacriticInsensitive]) != nil }
+    }
+
+    func isRunning(_ item: Item) -> Bool {
+        item.ref.bundleID.map(runningIDs.contains) ?? false
+    }
+
+    func quit(_ item: Item) {
+        guard let id = item.ref.bundleID else { return }
+        NSRunningApplication.runningApplications(withBundleIdentifier: id).forEach { $0.terminate() }
+    }
+
+    /// Esc clears the filter or closes, Return opens, arrows move, typing filters.
+    func handle(_ event: NSEvent) -> Bool {
+        let modifiers = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        if modifiers.contains(.command) {
+            if event.charactersIgnoringModifiers == "w" { onDismiss(); return true }
+            return false
+        }
+        let list = filtered
+        switch event.keyCode {
+        case 53:  // Esc
+            if query.isEmpty { onDismiss() } else { query = "" }
+        case 36, 76:  // Return, Enter
+            if let index = selection ?? (list.isEmpty ? nil : 0), list.indices.contains(index) { onLaunch(list[index]) }
+        case 51:  // Delete
+            if !query.isEmpty { query.removeLast() }
+        case 123: move(by: -1, in: list)
+        case 124: move(by: 1, in: list)
+        case 125: move(by: columns, in: list)
+        case 126: move(by: -columns, in: list)
+        default:
+            guard let characters = event.characters, !characters.isEmpty,
+                  characters.unicodeScalars.allSatisfy({ !CharacterSet.controlCharacters.contains($0) })
+            else { return false }
+            query += characters
+        }
+        return true
+    }
+
+    private func move(by offset: Int, in list: [Item]) {
+        guard !list.isEmpty else { return }
+        guard let current = selection else { selection = 0; return }
+        let next = current + offset
+        if list.indices.contains(next) { selection = next }
     }
 }
 
@@ -165,128 +295,171 @@ struct Placement {
 }
 
 struct FolderPopover: View {
-    let name: String
-    let apps: [String]
-    var highlighted: Set<String> = []
+    @ObservedObject var model: PopupModel
     let anchor: UnitPoint
-    let onLaunch: (String) -> Void
-    let onEdit: () -> Void
-    /// Offscreen rendering (README screenshots) can't draw the window blur or run the intro animation.
+    /// Offscreen rendering (README screenshots) can't draw the glass/blur or run the intro animation.
     var forScreenshot = false
 
     @State private var appeared = false
     private var visible: Bool { appeared || forScreenshot }
 
-    private var columns: Int {
-        apps.count <= 3 ? max(apps.count, 1) : Int(Double(apps.count).squareRoot().rounded(.up))
-    }
-
-    private var rows: [[String]] {
-        stride(from: 0, to: apps.count, by: columns).map { Array(apps[$0..<min($0 + columns, apps.count)]) }
-    }
+    private let tileSize = CGSize(width: 88, height: 104)
+    private let spacing: CGFloat = 6
+    private let cornerRadius: CGFloat = 26
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Text(name)
-                    .font(.system(size: 15, weight: .semibold))
-                    .lineLimit(1)
-                Spacer(minLength: 16)
-                Button(action: onEdit) {
-                    Image(systemName: "slider.horizontal.3")
-                }
-                .buttonStyle(.plain)
-                .foregroundStyle(.secondary)
-                .help("Edit folders")
+        content
+            .padding(14)
+            .background(background)
+            .scaleEffect(visible ? 1 : 0.88, anchor: anchor)
+            .opacity(visible ? 1 : 0)
+            .onAppear {
+                withAnimation(.spring(response: 0.26, dampingFraction: 0.82)) { appeared = true }
             }
-            .padding(.horizontal, 6)
+    }
 
-            if apps.isEmpty {
-                Text("This folder is empty.\nAdd apps in Dock Folders.")
+    private var content: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            header
+            if model.items.isEmpty {
+                Text("This folder is empty.\nDrop apps on its Dock icon, or add them in Dock Folders.")
                     .multilineTextAlignment(.center)
                     .foregroundStyle(.secondary)
-                    .frame(width: 240, height: 90)
+                    .frame(width: 260, height: 90)
             } else {
-                VStack(alignment: .leading, spacing: 6) {
-                    ForEach(rows.indices, id: \.self) { index in
-                        HStack(spacing: 6) {
-                            ForEach(rows[index], id: \.self) { path in
-                                AppTile(path: path, isNew: highlighted.contains(path), onLaunch: onLaunch)
-                            }
+                grid
+            }
+        }
+    }
+
+    private var header: some View {
+        HStack(spacing: 8) {
+            Text(model.name)
+                .font(.system(size: 15, weight: .semibold))
+                .lineLimit(1)
+            Spacer(minLength: 12)
+            if !model.query.isEmpty {
+                HStack(spacing: 4) {
+                    Image(systemName: "magnifyingglass")
+                    Text(model.query).lineLimit(1).truncationMode(.head)
+                }
+                .font(.system(size: 12))
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(Capsule().fill(Color.primary.opacity(0.1)))
+                .frame(maxWidth: 160, alignment: .trailing)
+            }
+            Button(action: model.onEdit) {
+                Image(systemName: "slider.horizontal.3")
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(.secondary)
+            .help("Edit folders")
+        }
+        .padding(.horizontal, 6)
+    }
+
+    private var grid: some View {
+        let list = model.filtered
+        let gridWidth = CGFloat(model.columns) * tileSize.width + CGFloat(model.columns - 1) * spacing
+        let gridHeight = CGFloat(model.rows) * tileSize.height + CGFloat(model.rows - 1) * spacing
+        let rows = stride(from: 0, to: list.count, by: model.columns).map { start in
+            Array(start..<min(start + model.columns, list.count))
+        }
+        return ZStack(alignment: .topLeading) {
+            VStack(alignment: .leading, spacing: spacing) {
+                ForEach(rows, id: \.self) { row in
+                    HStack(spacing: spacing) {
+                        ForEach(row, id: \.self) { index in
+                            AppTile(item: list[index], model: model,
+                                    isSelected: model.selection == index,
+                                    isNew: model.highlighted.contains(list[index].path),
+                                    size: tileSize)
                         }
                     }
                 }
             }
-        }
-        .padding(14)
-        .background(
-            Group {
-                if forScreenshot {
-                    RoundedRectangle(cornerRadius: 22, style: .continuous)
-                        .fill(Color(white: 0.97).opacity(0.9))
-                        .shadow(color: .black.opacity(0.25), radius: 24, y: 10)
-                } else {
-                    VisualEffect()
-                        .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
-                }
+            if list.isEmpty {
+                Text("No apps match “\(model.query)”")
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 22, style: .continuous)
-                .strokeBorder(Color.white.opacity(0.18), lineWidth: 1)
-        )
-        .scaleEffect(visible ? 1 : 0.88, anchor: anchor)
-        .opacity(visible ? 1 : 0)
-        .onAppear {
-            withAnimation(.spring(response: 0.26, dampingFraction: 0.82)) { appeared = true }
+        }
+        .frame(width: gridWidth, height: gridHeight, alignment: .topLeading)
+    }
+
+    @ViewBuilder
+    private var background: some View {
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        if forScreenshot {
+            shape.fill(Color(white: 0.97).opacity(0.9))
+                .shadow(color: .black.opacity(0.25), radius: 24, y: 10)
+        } else if #available(macOS 26.0, *) {
+            Color.clear.glassEffect(.regular, in: shape)
+        } else {
+            VisualEffect()
+                .clipShape(shape)
+                .overlay(shape.strokeBorder(Color.white.opacity(0.18), lineWidth: 1))
         }
     }
 }
 
 private struct AppTile: View {
-    let path: String
-    var isNew = false
-    let onLaunch: (String) -> Void
+    let item: PopupModel.Item
+    @ObservedObject var model: PopupModel
+    let isSelected: Bool
+    let isNew: Bool
+    let size: CGSize
     @State private var hovering = false
 
     private var iconImage: Image {
-        if let bitmap = AppInfo.bitmapIcon(for: path, pixels: 256) {
+        if let bitmap = AppInfo.bitmapIcon(for: item.path, pixels: 256) {
             return Image(decorative: bitmap, scale: 4)
         }
-        return Image(nsImage: AppInfo.icon(for: path))
+        return Image(nsImage: AppInfo.icon(for: item.path))
+    }
+
+    private var fill: Color {
+        if isSelected { return Color.accentColor.opacity(0.28) }
+        if isNew { return Color.accentColor.opacity(0.18) }
+        return Color.primary.opacity(hovering ? 0.1 : 0)
     }
 
     var body: some View {
-        VStack(spacing: 5) {
+        VStack(spacing: 4) {
             iconImage
                 .resizable()
                 .interpolation(.high)
                 .frame(width: 64, height: 64)
                 .scaleEffect(hovering ? 1.06 : 1)
-            Text(AppInfo.name(for: path))
+            Text(item.name)
                 .font(.system(size: 11))
                 .lineLimit(1)
                 .truncationMode(.tail)
-                .frame(width: 80)
+                .frame(width: size.width - 8)
+            Circle()
+                .fill(Color.primary.opacity(model.isRunning(item) ? 0.55 : 0))
+                .frame(width: 4, height: 4)
         }
-        .padding(.vertical, 8)
-        .padding(.horizontal, 4)
-        .background(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .fill(isNew ? Color.accentColor.opacity(0.22) : Color.primary.opacity(hovering ? 0.1 : 0))
-        )
+        .frame(width: size.width, height: size.height)
+        .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(fill))
         .contentShape(Rectangle())
         .onHover { hovering in
             withAnimation(.easeOut(duration: 0.12)) { self.hovering = hovering }
         }
-        .onTapGesture { onLaunch(path) }
+        .onTapGesture { model.onLaunch(item) }
         .contextMenu {
-            Button("Open") { onLaunch(path) }
+            Button("Open") { model.onLaunch(item) }
             Button("Show in Finder") {
-                NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
+                NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: item.path)])
             }
+            if model.isRunning(item) {
+                Button("Quit \(item.name)") { model.quit(item) }
+            }
+            Divider()
+            Button("Remove from Folder") { model.onRemove(item) }
         }
-        .help(AppInfo.name(for: path))
+        .help(item.name)
     }
 }
 

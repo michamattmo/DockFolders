@@ -19,6 +19,8 @@ struct ManagerApp: App {
             CommandGroup(after: .newItem) {
                 Button("Rebuild All Dock Folders") { model.rebuildAll() }
                     .keyboardShortcut("r", modifiers: [.command, .shift])
+                Button("Restart Dock") { model.restartDock() }
+                    .help("Use this if a folder icon in the Dock still looks old")
             }
         }
     }
@@ -32,16 +34,19 @@ final class ManagerModel: ObservableObject {
     @Published var errorMessage: String?
     /// Folders currently in the Dock.
     @Published private(set) var inDock: Set<UUID> = []
-    /// Folders whose Dock tile shows an old name or icon.
+    /// Folders whose Dock tile is out of date (only a rename still needs a manual update).
     @Published private(set) var stale: Set<UUID> = []
     @Published private(set) var busy = false
+    @Published private(set) var refreshingIcon: Set<UUID> = []
 
     private let dockQueue = DispatchQueue(label: "dockfolders.dock", qos: .userInitiated)
+    private var pendingRefresh: [UUID: DispatchWorkItem] = [:]
 
     init() {
-        folders = FolderStore.load()
+        folders = Self.loadHealed()
         selection = folders.first?.id
         refreshDockState()
+        updateOutdatedLaunchers()
     }
 
     /// In-memory folders for rendering screenshots; nothing is read from or saved to disk.
@@ -51,13 +56,22 @@ final class ManagerModel: ObservableObject {
         inDock = Set(demo.map(\.id))
     }
 
+    /// Loads folders and updates the paths of apps that were renamed or moved.
+    private static func loadHealed() -> [DockFolder] {
+        var folders = FolderStore.load()
+        var changed = false
+        for index in folders.indices where folders[index].heal() { changed = true }
+        if changed { FolderStore.save(folders) }
+        return folders
+    }
+
     func folder(_ id: UUID) -> DockFolder? {
         folders.first { $0.id == id }
     }
 
     /// Picks up apps that were dropped onto a folder's Dock tile while this window was in the background.
     func reloadFromDisk() {
-        let onDisk = FolderStore.load()
+        let onDisk = Self.loadHealed()
         if onDisk != folders { folders = onDisk }
         if let selection, folder(selection) == nil { self.selection = folders.first?.id }
         refreshDockState()
@@ -71,6 +85,25 @@ final class ManagerModel: ObservableObject {
             DispatchQueue.main.async {
                 self.inDock = inDock
                 self.stale = stale
+                // Icon changes that don't need a rename are applied automatically.
+                for folder in snapshot where stale.contains(folder.id) && !Installer.needsRename(folder) {
+                    self.scheduleIconRefresh(folder.id)
+                }
+            }
+        }
+    }
+
+    /// After an app update, launchers built by the old version are rebuilt in place.
+    private func updateOutdatedLaunchers() {
+        let snapshot = folders
+        dockQueue.async {
+            var failures: [String] = []
+            for folder in Installer.outdated(snapshot) {
+                do { try Installer.install(folder) } catch { failures.append("\(folder.name): \(error.localizedDescription)") }
+            }
+            DispatchQueue.main.async {
+                if !failures.isEmpty { self.errorMessage = "Couldn't update some folders:\n" + failures.joined(separator: "\n") }
+                self.refreshDockState()
             }
         }
     }
@@ -90,16 +123,37 @@ final class ManagerModel: ObservableObject {
     func update(_ folder: DockFolder) {
         guard let index = folders.firstIndex(where: { $0.id == folder.id }), folders[index] != folder else { return }
         folders[index] = folder
-        // App order and membership show up live in the popup; only the icon and name need a Dock refresh.
-        if inDock.contains(folder.id) {
-            if Installer.needsUpdate(folder) { stale.insert(folder.id) } else { stale.remove(folder.id) }
+        guard inDock.contains(folder.id) else { return }
+        if Installer.needsUpdate(folder) { stale.insert(folder.id) } else { stale.remove(folder.id) }
+        // Colour and app changes refresh the Dock icon by themselves; a rename waits for the button,
+        // because it moves the launcher and restarts the Dock.
+        if !Installer.needsRename(folder) { scheduleIconRefresh(folder.id) }
+    }
+
+    /// Refreshes a folder's Dock icon shortly after the last change (no Dock restart).
+    private func scheduleIconRefresh(_ id: UUID) {
+        pendingRefresh[id]?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, let folder = self.folder(id), self.inDock.contains(id),
+                  Installer.needsUpdate(folder), !Installer.needsRename(folder) else { return }
+            self.refreshingIcon.insert(id)
+            self.dockQueue.async {
+                let result = Result { try Installer.install(folder) }
+                DispatchQueue.main.async {
+                    self.refreshingIcon.remove(id)
+                    if case .failure(let error) = result { self.errorMessage = error.localizedDescription }
+                    if let latest = self.folder(id), !Installer.needsUpdate(latest) { self.stale.remove(id) }
+                }
+            }
         }
+        pendingRefresh[id] = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8, execute: work)
     }
 
     func addApps(_ urls: [URL], to id: UUID) {
         guard var folder = folder(id) else { return }
-        for url in urls where url.pathExtension == "app" && !folder.apps.contains(url.path) {
-            folder.apps.append(url.path)
+        for url in urls where url.pathExtension == "app" && !folder.contains(path: url.path) {
+            folder.apps.append(AppRef(path: url.path))
         }
         update(folder)
     }
@@ -121,12 +175,16 @@ final class ManagerModel: ObservableObject {
         runDockWork { try Installer.rebuildAll(snapshot) }
     }
 
+    func restartDock() {
+        runDockWork { Dock.restart() }
+    }
+
     func removeFromDock(_ id: UUID) {
         guard let folder = folder(id) else { return }
         runDockWork { try Installer.uninstall(folder) }
     }
 
-    /// Dock changes restart the Dock and wait for it, so they never run on the main thread.
+    /// Dock changes can restart the Dock and wait for it, so they never run on the main thread.
     private func runDockWork(_ work: @escaping () throws -> Void) {
         busy = true
         dockQueue.async {
@@ -148,7 +206,7 @@ struct ContentView: View {
             List(selection: $model.selection) {
                 ForEach(model.folders) { folder in
                     HStack(spacing: 10) {
-                        Image(nsImage: FolderIcon.image(apps: folder.apps, tint: folder.tint, size: 64))
+                        Image(nsImage: FolderIcon.image(apps: folder.paths, tint: folder.tint, size: 64))
                             .resizable()
                             .frame(width: 30, height: 30)
                         Text(folder.name)
@@ -222,7 +280,7 @@ struct FolderDetail: View {
 
         VStack(alignment: .leading, spacing: 0) {
             HStack(alignment: .center, spacing: 22) {
-                Image(nsImage: FolderIcon.image(apps: current.apps, tint: current.tint, size: 256))
+                Image(nsImage: FolderIcon.image(apps: current.paths, tint: current.tint, size: 256))
                     .resizable()
                     .frame(width: 116, height: 116)
 
@@ -250,9 +308,11 @@ struct FolderDetail: View {
 
                     HStack(spacing: 10) {
                         if inDock {
-                            Button("Update Dock Icon") { model.putInDock(id) }
-                                .buttonStyle(.borderedProminent)
-                                .disabled(!model.stale.contains(id) || model.busy)
+                            if model.stale.contains(id) && Installer.needsRename(current) {
+                                Button("Update Dock") { model.putInDock(id) }
+                                    .buttonStyle(.borderedProminent)
+                                    .disabled(model.busy)
+                            }
                             Button("Remove from Dock") { model.removeFromDock(id) }
                                 .disabled(model.busy)
                         } else {
@@ -260,13 +320,16 @@ struct FolderDetail: View {
                                 .buttonStyle(.borderedProminent)
                                 .disabled(model.busy)
                         }
-                        if model.busy {
+                        if model.busy || model.refreshingIcon.contains(id) {
                             ProgressView().controlSize(.small)
-                            Text("Updating the Dock…").font(.caption).foregroundStyle(.secondary)
+                            Text(model.busy ? "Updating the Dock…" : "Updating icon…")
+                                .font(.caption).foregroundStyle(.secondary)
                         }
                     }
                     Text(inDock
-                         ? (model.stale.contains(id) ? "Name or icon changed — update to refresh the Dock (it restarts briefly)." : "In the Dock. App changes show up immediately.")
+                         ? (model.stale.contains(id) && Installer.needsRename(current)
+                            ? "Renamed. Click Update Dock to rename it in the Dock (the Dock restarts briefly)."
+                            : "In the Dock. Changes to apps and colour update the Dock icon automatically.")
                          : "Adds a folder tile to the right of your Dock apps (the Dock restarts briefly).")
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -303,9 +366,9 @@ struct FolderDetail: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 List {
-                    ForEach(current.apps, id: \.self) { path in
-                        AppRow(path: path) {
-                            folder.wrappedValue.apps.removeAll { $0 == path }
+                    ForEach(current.apps, id: \.self) { ref in
+                        AppRow(ref: ref) {
+                            folder.wrappedValue.apps.removeAll { $0 == ref }
                         }
                     }
                     .onMove { folder.wrappedValue.apps.move(fromOffsets: $0, toOffset: $1) }
@@ -354,19 +417,21 @@ struct FolderDetail: View {
 }
 
 private struct AppRow: View {
-    let path: String
+    let ref: AppRef
     let onRemove: () -> Void
 
     var body: some View {
+        let resolved = ref.resolvedPath
+        let path = resolved ?? ref.path
         HStack(spacing: 10) {
             Image(nsImage: AppInfo.icon(for: path))
                 .resizable()
                 .frame(width: 32, height: 32)
             VStack(alignment: .leading, spacing: 1) {
                 Text(AppInfo.name(for: path))
-                Text(AppInfo.exists(path) ? path : "Missing: \(path)")
+                Text(resolved != nil ? path : "Missing: \(path)")
                     .font(.caption)
-                    .foregroundStyle(AppInfo.exists(path) ? Color.secondary : Color.red)
+                    .foregroundStyle(resolved != nil ? Color.secondary : Color.red)
                     .lineLimit(1)
                     .truncationMode(.middle)
             }

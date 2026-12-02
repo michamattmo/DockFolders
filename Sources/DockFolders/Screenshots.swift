@@ -12,9 +12,9 @@ enum Screenshots {
 
     private static var demoFolders: [DockFolder] {
         [
-            DockFolder(name: "Productivity", apps: ["Notes", "Calendar", "Reminders", "Mail", "Freeform", "TextEdit"].map(app), tint: .blue),
-            DockFolder(name: "Media", apps: ["Music", "Photos", "Podcasts", "TV"].map(app), tint: .pink),
-            DockFolder(name: "Utilities", apps: ["Calculator", "Preview", "Weather", "Clock", "Maps"].map(app), tint: .graphite),
+            DockFolder(name: "Productivity", apps: ["Notes", "Calendar", "Reminders", "Mail", "Freeform", "TextEdit"].map(app).map(AppRef.init(path:)), tint: .blue),
+            DockFolder(name: "Media", apps: ["Music", "Photos", "Podcasts", "TV"].map(app).map(AppRef.init(path:)), tint: .pink),
+            DockFolder(name: "Utilities", apps: ["Calculator", "Preview", "Weather", "Clock", "Maps"].map(app).map(AppRef.init(path:)), tint: .graphite),
         ]
     }
 
@@ -95,8 +95,7 @@ private struct DockScene: View {
                            startPoint: .topLeading, endPoint: .bottomTrailing)
 
             VStack(spacing: 14) {
-                FolderPopover(name: open.name, apps: open.apps, anchor: .bottom,
-                              onLaunch: { _ in }, onEdit: {}, forScreenshot: true)
+                FolderPopover(model: PopupModel(name: open.name, refs: open.apps), anchor: .bottom, forScreenshot: true)
                     .fixedSize()
                     .offset(x: offset)
 
@@ -106,7 +105,7 @@ private struct DockScene: View {
                     }
                     Rectangle().fill(Color.black.opacity(0.18)).frame(width: 1, height: tile * 0.8)
                     ForEach(folders) { folder in
-                        Image(nsImage: FolderIcon.image(apps: folder.apps, tint: folder.tint, size: 256))
+                        Image(nsImage: FolderIcon.image(apps: folder.paths, tint: folder.tint, size: 256))
                             .resizable().frame(width: tile, height: tile)
                     }
                 }

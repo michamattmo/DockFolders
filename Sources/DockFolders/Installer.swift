@@ -35,7 +35,7 @@ enum Installer {
         let contents = (try? FileManager.default.contentsOfDirectory(
             at: launchersDirectory, includingPropertiesForKeys: nil)) ?? []
         return contents.filter { url in
-            guard url.pathExtension == "app",
+            guard url.pathExtension == "app", !url.lastPathComponent.hasPrefix("."),
                   let info = NSDictionary(contentsOf: url.appendingPathComponent("Contents/Info.plist"))
             else { return false }
             return info[folderKey] as? String == id.uuidString
@@ -46,38 +46,87 @@ enum Installer {
         Dock.contains(bundleID: bundleID(for: folder))
     }
 
-    /// Builds (or rebuilds) the launcher for a folder and puts it in the Dock, keeping its Dock position.
-    static func install(_ folder: DockFolder) throws {
-        let launcher = try buildLauncher(for: folder)
-        try Dock.upsert([(launcher, folder.name, bundleID(for: folder))])
+    /// The installed manager app that launchers are copied from (never a launcher itself).
+    private static var managerURL: URL? {
+        let candidates = [NSWorkspace.shared.urlForApplication(withBundleIdentifier: managerBundleID), Bundle.main.bundleURL]
+        return candidates.compactMap { $0 }.first { url in
+            url.pathExtension == "app" && Bundle(url: url)?.object(forInfoDictionaryKey: folderKey) == nil
+        }
     }
 
-    /// Rebuilds every folder that is in the Dock or has a launcher, with a single Dock restart.
+    private static func build(of bundle: URL) -> String? {
+        NSDictionary(contentsOf: bundle.appendingPathComponent("Contents/Info.plist"))?["CFBundleVersion"] as? String
+    }
+
+    /// Builds or refreshes the folder's launcher and makes sure it is in the Dock.
+    /// The launcher keeps its path when the name is unchanged, so the Dock tile stays valid and
+    /// the Dock doesn't need a restart. Only a rename (new path) or a new tile restarts the Dock.
+    /// - Parameter fromLauncher: true when a running launcher refreshes its own icon.
+    static func install(_ folder: DockFolder, fromLauncher: Bool = false) throws {
+        let launcher = try buildLauncher(for: folder, quitRunning: !fromLauncher)
+        if Dock.tilePath(bundleID: bundleID(for: folder)) != launcher.standardizedFileURL.path {
+            try Dock.upsert([(launcher, folder.name, bundleID(for: folder))])
+        }
+        if !fromLauncher { startInBackground(launcher, bundleID: bundleID(for: folder)) }
+    }
+
+    /// Rebuilds every folder that is in the Dock or has a launcher. The Dock only restarts
+    /// if a tile has to change.
     static func rebuildAll(_ folders: [DockFolder]) throws {
         var tiles: [(URL, String, String)] = []
+        var launchers: [(URL, String)] = []
         for folder in folders where isInDock(folder) || !installedBundles(for: folder.id).isEmpty {
-            tiles.append((try buildLauncher(for: folder), folder.name, bundleID(for: folder)))
+            let launcher = try buildLauncher(for: folder, quitRunning: true)
+            launchers.append((launcher, bundleID(for: folder)))
+            if Dock.tilePath(bundleID: bundleID(for: folder)) != launcher.standardizedFileURL.path {
+                tiles.append((launcher, folder.name, bundleID(for: folder)))
+            }
         }
         if !tiles.isEmpty { try Dock.upsert(tiles) }
+        for (launcher, id) in launchers { startInBackground(launcher, bundleID: id) }
     }
 
-    private static func buildLauncher(for folder: DockFolder) throws -> URL {
-        // Always copy the real manager app, so a launcher can never end up copying another launcher.
-        let source = NSWorkspace.shared.urlForApplication(withBundleIdentifier: managerBundleID)
-            .flatMap { Bundle(url: $0)?.object(forInfoDictionaryKey: folderKey) == nil ? $0 : nil }
-            ?? Bundle.main.bundleURL
-        guard source.pathExtension == "app",
-              Bundle(url: source)?.object(forInfoDictionaryKey: folderKey) == nil
-        else { throw InstallError.notBundled }
+    /// Folders whose launcher was built by an older version of this app.
+    static func outdated(_ folders: [DockFolder]) -> [DockFolder] {
+        guard let manager = managerURL, let current = build(of: manager) else { return [] }
+        return folders.filter { folder in
+            guard let bundle = installedBundles(for: folder.id).first else { return false }
+            return build(of: bundle) != current
+        }
+    }
 
+    /// Name the launcher bundle would get for this folder name.
+    static func bundleName(for name: String) -> String {
+        var base = name
+            .replacingOccurrences(of: "/", with: "-")
+            .replacingOccurrences(of: ":", with: "-")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if base.isEmpty || base.hasPrefix(".") { base = "Folder" + base }
+        return base
+    }
+
+    /// True when applying this folder means renaming its launcher, which needs a Dock restart.
+    static func needsRename(_ folder: DockFolder) -> Bool {
+        guard let bundle = installedBundles(for: folder.id).first else { return false }
+        return bundle.deletingPathExtension().lastPathComponent != bundleName(for: folder.name)
+    }
+
+    private static func buildLauncher(for folder: DockFolder, quitRunning: Bool) throws -> URL {
+        guard let source = managerURL else { throw InstallError.notBundled }
         let fm = FileManager.default
         try fm.createDirectory(at: launchersDirectory, withIntermediateDirectories: true)
-        for old in installedBundles(for: folder.id) { try? fm.removeItem(at: old) }
 
-        let destination = freeBundleURL(for: folder.name)
-        try fm.copyItem(at: source, to: destination)
+        let existing = installedBundles(for: folder.id)
+        let wanted = bundleName(for: folder.name)
+        let destination = existing.first { $0.deletingPathExtension().lastPathComponent == wanted }
+            ?? freeBundleURL(for: wanted)
 
-        let plistURL = destination.appendingPathComponent("Contents/Info.plist")
+        // Build in a hidden staging bundle first, then swap its Contents into place.
+        let staging = launchersDirectory.appendingPathComponent(".staging-\(UUID().uuidString).app", isDirectory: true)
+        defer { try? fm.removeItem(at: staging) }
+        try fm.copyItem(at: source, to: staging)
+
+        let plistURL = staging.appendingPathComponent("Contents/Info.plist")
         var info = (NSDictionary(contentsOf: plistURL) as? [String: Any]) ?? [:]
         info["CFBundleIdentifier"] = bundleID(for: folder)
         info["CFBundleName"] = folder.name
@@ -98,24 +147,61 @@ enum Installer {
         let plistData = try PropertyListSerialization.data(fromPropertyList: info, format: .xml, options: 0)
         try plistData.write(to: plistURL)
 
-        let resources = destination.appendingPathComponent("Contents/Resources", isDirectory: true)
+        let resources = staging.appendingPathComponent("Contents/Resources", isDirectory: true)
         try? fm.removeItem(at: resources.appendingPathComponent("AppIcon.icns"))
-        try FolderIcon.writeICNS(apps: folder.apps, tint: folder.tint,
+        try FolderIcon.writeICNS(apps: folder.paths, tint: folder.tint,
                                  to: resources.appendingPathComponent("FolderIcon.icns"))
 
         // The Info.plist changed, so the bundle has to be signed again (ad-hoc is enough locally).
-        try? fm.removeItem(at: destination.appendingPathComponent("Contents/_CodeSignature"))
-        try Shell.run("/usr/bin/codesign", ["--force", "--sign", "-", destination.path])
+        try? fm.removeItem(at: staging.appendingPathComponent("Contents/_CodeSignature"))
+        try Shell.run("/usr/bin/codesign", ["--force", "--sign", "-", staging.path])
+
+        if quitRunning { quitRunningLauncher(bundleID: bundleID(for: folder)) }
+        if fm.fileExists(atPath: destination.path) {
+            // Swapping Contents keeps the bundle folder itself, which the Dock tile points at.
+            _ = try fm.replaceItemAt(destination.appendingPathComponent("Contents", isDirectory: true),
+                                     withItemAt: staging.appendingPathComponent("Contents", isDirectory: true))
+        } else {
+            try fm.moveItem(at: staging, to: destination)
+        }
+        for old in existing where old.standardizedFileURL != destination.standardizedFileURL {
+            try? fm.removeItem(at: old)
+        }
 
         try? fm.setAttributes([.modificationDate: Date()], ofItemAtPath: destination.path)
         LSRegisterURL(destination as CFURL, true)
+        NSWorkspace.shared.noteFileSystemChanged(destination.path)
         return destination
+    }
+
+    /// Quits a running (resident) launcher so the next click runs the new build.
+    private static func quitRunningLauncher(bundleID id: String) {
+        let running = NSRunningApplication.runningApplications(withBundleIdentifier: id)
+            .filter { $0.processIdentifier != ProcessInfo.processInfo.processIdentifier }
+        guard !running.isEmpty else { return }
+        running.forEach { $0.terminate() }
+        let deadline = Date().addingTimeInterval(2)
+        while Date() < deadline, running.contains(where: { !$0.isTerminated }) {
+            Thread.sleep(forTimeInterval: 0.05)
+        }
+        running.filter { !$0.isTerminated }.forEach { $0.forceTerminate() }
+    }
+
+    /// Starts a launcher hidden, so the first click on its Dock tile opens the folder instantly.
+    private static func startInBackground(_ launcher: URL, bundleID id: String) {
+        guard NSRunningApplication.runningApplications(withBundleIdentifier: id).isEmpty else { return }
+        let configuration = NSWorkspace.OpenConfiguration()
+        configuration.activates = false
+        configuration.addsToRecentItems = false
+        configuration.arguments = [LauncherDelegate.backgroundArgument]
+        NSWorkspace.shared.openApplication(at: launcher, configuration: configuration)
     }
 
     static func uninstall(_ folder: DockFolder) throws {
         if Dock.contains(bundleID: bundleID(for: folder)) {
             try Dock.remove(bundleID: bundleID(for: folder))
         }
+        quitRunningLauncher(bundleID: bundleID(for: folder))
         for bundle in installedBundles(for: folder.id) {
             try? FileManager.default.removeItem(at: bundle)
         }
@@ -123,7 +209,7 @@ enum Installer {
 
     /// Everything the Dock tile shows: when this changes, the launcher needs rebuilding.
     static func iconSignature(for folder: DockFolder) -> String {
-        ([folder.name, folder.tint.rawValue] + folder.apps.prefix(9)).joined(separator: "\n")
+        ([folder.name, folder.tint.rawValue] + folder.paths.prefix(9)).joined(separator: "\n")
     }
 
     /// True when the folder's Dock tile shows an old name/icon or points at a missing launcher.
@@ -136,13 +222,7 @@ enum Installer {
         return info[signatureKey] as? String != iconSignature(for: folder)
     }
 
-    private static func freeBundleURL(for name: String) -> URL {
-        var base = name
-            .replacingOccurrences(of: "/", with: "-")
-            .replacingOccurrences(of: ":", with: "-")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        if base.isEmpty || base.hasPrefix(".") { base = "Folder" + base }
-
+    private static func freeBundleURL(for base: String) -> URL {
         var candidate = base
         var counter = 2
         while FileManager.default.fileExists(
@@ -246,7 +326,7 @@ enum Dock {
 
     /// Force-quits the Dock so it can't write its old tile list back on the way out,
     /// then waits until launchd has started it again and it has settled.
-    private static func restart() {
+    static func restart() {
         let old = NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.dock").first?.processIdentifier
         _ = try? Shell.run("/usr/bin/killall", ["-KILL", "Dock"])
         let deadline = Date().addingTimeInterval(8)

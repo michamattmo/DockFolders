@@ -29,11 +29,74 @@ private func rgb(_ hex: Int) -> NSColor {
             alpha: 1)
 }
 
+/// An app in a folder. The bundle ID lets the folder find the app again after it is
+/// renamed or moved (e.g. "Microsoft Excel.app" after an update).
+struct AppRef: Codable, Hashable {
+    var path: String
+    var bundleID: String?
+
+    init(path: String) {
+        self.init(path: path, bundleID: Bundle(path: path)?.bundleIdentifier)
+    }
+
+    init(path: String, bundleID: String?) {
+        self.path = path
+        self.bundleID = bundleID
+    }
+
+    /// Older folders.json files store plain path strings.
+    init(from decoder: Decoder) throws {
+        if let path = try? decoder.singleValueContainer().decode(String.self) {
+            self.init(path: path)
+            return
+        }
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let path = try container.decode(String.self, forKey: .path)
+        let bundleID = try container.decodeIfPresent(String.self, forKey: .bundleID)
+        self.init(path: path, bundleID: bundleID ?? Bundle(path: path)?.bundleIdentifier)
+    }
+
+    /// Where the app is now: its saved path if that is still the same app, otherwise wherever
+    /// Launch Services finds its bundle ID. Nil when the app is gone.
+    var resolvedPath: String? {
+        if AppInfo.exists(path) {
+            if bundleID == nil || Bundle(path: path)?.bundleIdentifier == bundleID { return path }
+        }
+        guard let bundleID, let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) else {
+            return nil
+        }
+        return url.path
+    }
+
+    /// The path to show and draw: the resolved one, or the saved one when the app is missing.
+    var currentPath: String { resolvedPath ?? path }
+}
+
 struct DockFolder: Codable, Identifiable, Hashable {
     var id = UUID()
     var name: String
-    var apps: [String] = []
+    var apps: [AppRef] = []
     var tint: FolderTint = .graphite
+
+    /// Current paths of all apps, for drawing.
+    var paths: [String] { apps.map(\.currentPath) }
+
+    func contains(path: String) -> Bool {
+        let bundleID = Bundle(path: path)?.bundleIdentifier
+        return apps.contains { $0.path == path || (bundleID != nil && $0.bundleID == bundleID) }
+    }
+
+    /// Updates saved paths of apps that moved. Returns true if anything changed.
+    mutating func heal() -> Bool {
+        var changed = false
+        for index in apps.indices {
+            if let resolved = apps[index].resolvedPath, resolved != apps[index].path {
+                apps[index].path = resolved
+                changed = true
+            }
+        }
+        return changed
+    }
 }
 
 /// Folders are stored as JSON so the manager and every folder launcher read the same list.
