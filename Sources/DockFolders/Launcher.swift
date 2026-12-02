@@ -551,8 +551,10 @@ struct FolderPopover: View {
     private var background: some View {
         let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
         if forScreenshot {
-            shape.fill(Color(white: 0.97).opacity(0.9))
-                .shadow(color: .black.opacity(0.25), radius: 24, y: 10)
+            ZStack {
+                OutsideShadow(shape: shape)  // same shadow as the real popup
+                shape.fill(Color(white: 0.97).opacity(0.9))
+            }
         } else if #available(macOS 26.0, *) {
             ZStack {
                 OutsideShadow(shape: shape)
@@ -643,18 +645,26 @@ struct VisualEffect: NSViewRepresentable {
 /// A soft shadow drawn only outside the shape, so it never darkens the glass on top.
 private struct OutsideShadow<S: Shape>: View {
     let shape: S
+    private let margin: CGFloat = 40
 
     var body: some View {
+        // A mask only covers its own frame, so widen the frame to hold the blur, cut out the
+        // popup's shape (the glass shows through there), then give the space back.
         shape
             .fill(Color.black.opacity(0.28))
             .blur(radius: 14)
             .offset(y: 6)
+            .padding(margin)
             .mask(
-                ZStack {
-                    Rectangle().padding(-60)
-                    shape.blendMode(.destinationOut)
+                GeometryReader { geometry in
+                    let bounds = CGRect(origin: .zero, size: geometry.size)
+                    Path { path in
+                        path.addRect(bounds)
+                        path.addPath(shape.path(in: bounds.insetBy(dx: margin, dy: margin)))
+                    }
+                    .fill(style: FillStyle(eoFill: true))
                 }
-                .compositingGroup()
             )
+            .padding(-margin)
     }
 }
