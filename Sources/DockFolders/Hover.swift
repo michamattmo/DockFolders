@@ -9,6 +9,11 @@ import ApplicationServices
 /// helper tells that folder's launcher to show its popup without taking focus.
 enum Hover {
     static let bundleID = "\(Installer.managerBundleID).hover"
+
+    /// Bump only when the helper's own code (HoverAgent) changes. Rebuilding the helper makes
+    /// macOS forget its Accessibility permission, so app updates don't rebuild it otherwise.
+    static let version = 1
+    private static let versionKey = "DFHoverVersion"
     static let roleKey = "DFRole"
     static let role = "hover"
 
@@ -48,8 +53,8 @@ enum Hover {
     }
 
     static var isOutdated: Bool {
-        guard let manager = Installer.managerURL, let current = Installer.build(of: manager) else { return false }
-        return Installer.build(of: helperURL) != current
+        guard let info = NSDictionary(contentsOf: helperURL.appendingPathComponent("Contents/Info.plist")) else { return true }
+        return (info[versionKey] as? Int ?? 1) != version  // helpers from before versioning are version 1
     }
 
     /// Builds the helper bundle, registers the LaunchAgent and starts it.
@@ -70,6 +75,7 @@ enum Hover {
         info["CFBundleDisplayName"] = "Dock Folders Hover"
         info["LSUIElement"] = true
         info[roleKey] = role
+        info[versionKey] = version
         try PropertyListSerialization.data(fromPropertyList: info, format: .xml, options: 0).write(to: plistURL)
         try? fm.removeItem(at: staging.appendingPathComponent("Contents/_CodeSignature"))
         try Shell.run("/usr/bin/codesign", ["--force", "--sign", "-", staging.path])

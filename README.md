@@ -43,7 +43,7 @@ Open **Dock Folders** from `/Applications` or Spotlight. Because you built it yo
 
 Later, you can also drop an app from Finder straight onto a folder in the Dock. The folder's icon updates by itself.
 
-**Open on hover (optional):** in **Dock Folders → Settings…** (⌘,), turn on *Open folders when the mouse rests on them in the Dock*. This installs a small helper, **Dock Folders Hover**, that starts at login. It needs Accessibility permission: turn it on in System Settings → Privacy & Security → Accessibility (Settings has a button for this). Because the app is signed locally, macOS forgets this permission after every update; then switch it off and on again. A folder opened by hovering doesn't take focus from your app; click into it to type.
+**Open on hover (optional):** in **Dock Folders → Settings…** (⌘,), turn on *Open folders when the mouse rests on them in the Dock*. This installs a small helper, **Dock Folders Hover**, that starts at login. It needs Accessibility permission: turn it on in System Settings → Privacy & Security → Accessibility (Settings has a button for this). Because the app is signed locally, macOS forgets this permission whenever the hover helper itself is updated (most updates leave it alone); then switch it off and on again. A folder opened by hovering doesn't take focus from your app; click into it to type.
 
 **In the popup:** type to filter, use the arrow keys and Return to open an app, Esc to close. Right-click an app to show it in Finder, quit it or remove it from the folder. A dot under an app means it's running.
 

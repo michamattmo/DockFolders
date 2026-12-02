@@ -150,7 +150,8 @@ final class LauncherDelegate: NSObject, NSApplicationDelegate {
         hosting.frame = NSRect(origin: .zero, size: size)
 
         window?.orderOut(nil)
-        let window = FolderWindow(contentRect: NSRect(origin: placement.origin(for: size), size: size))
+        let window = FolderWindow(contentRect: NSRect(origin: placement.origin(for: size, inset: FolderPopover.shadowInset),
+                                                      size: size))
         window.contentView = hosting
         window.onKey = { [weak model] event in model?.handle(event) ?? false }
         window.onBecomeKey = { [weak self] in self?.endHoverMode() }  // clicked into it
@@ -172,7 +173,6 @@ final class LauncherDelegate: NSObject, NSApplicationDelegate {
                 self.dismiss()
             }
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { window.invalidateShadow() }
     }
 
     private func activate() {
@@ -215,7 +215,9 @@ final class LauncherDelegate: NSObject, NSApplicationDelegate {
     /// The popup plus the strip between it and its Dock icon, so the mouse can travel from the
     /// icon up into the folder without closing it.
     private func isInSafeZone(_ point: NSPoint) -> Bool {
-        guard let frame = window?.frame, let placement else { return false }
+        guard let window, let placement else { return false }
+        // The window has a transparent margin for the shadow; measure from the visible popup.
+        let frame = window.frame.insetBy(dx: FolderPopover.shadowInset, dy: FolderPopover.shadowInset)
         if NSMouseInRect(point, frame.insetBy(dx: -12, dy: -12), false) { return true }
         let half: CGFloat = 45
         let screen = placement.screen
@@ -279,7 +281,7 @@ final class FolderWindow: NSPanel {
                    backing: .buffered, defer: false)
         isOpaque = false
         backgroundColor = .clear
-        hasShadow = true
+        hasShadow = false  // the popup draws its own shadow (the system one adds an edge line)
         level = .popUpMenu
         hidesOnDeactivate = false
         becomesKeyOnlyIfNeeded = false
@@ -420,6 +422,13 @@ struct Placement {
         }
     }
 
+    /// Window origin for a window of `size` whose visible popup sits `inset` in from its edges.
+    func origin(for size: NSSize, inset: CGFloat) -> NSPoint {
+        let visible = NSSize(width: size.width - 2 * inset, height: size.height - 2 * inset)
+        let origin = origin(for: visible)
+        return NSPoint(x: origin.x - inset, y: origin.y - inset)
+    }
+
     func origin(for size: NSSize) -> NSPoint {
         let gap: CGFloat = 10
         let tile: CGFloat = 36
@@ -453,6 +462,8 @@ struct FolderPopover: View {
     private let tileSize = CGSize(width: 88, height: 104)
     private let spacing: CGFloat = 6
     private let cornerRadius: CGFloat = 26
+    /// Transparent margin around the popup for its shadow.
+    static let shadowInset: CGFloat = 32
 
     var body: some View {
         content
@@ -460,6 +471,7 @@ struct FolderPopover: View {
             .background(background)
             .scaleEffect(visible ? 1 : 0.88, anchor: anchor)
             .opacity(visible ? 1 : 0)
+            .padding(forScreenshot ? 0 : Self.shadowInset)
             .onAppear {
                 withAnimation(.spring(response: 0.26, dampingFraction: 0.82)) { appeared = true }
             }
@@ -542,11 +554,17 @@ struct FolderPopover: View {
             shape.fill(Color(white: 0.97).opacity(0.9))
                 .shadow(color: .black.opacity(0.25), radius: 24, y: 10)
         } else if #available(macOS 26.0, *) {
-            Color.clear.glassEffect(.regular, in: shape)
+            ZStack {
+                OutsideShadow(shape: shape)
+                Color.clear.glassEffect(.regular, in: shape)
+            }
         } else {
-            VisualEffect()
-                .clipShape(shape)
-                .overlay(shape.strokeBorder(Color.white.opacity(0.18), lineWidth: 1))
+            ZStack {
+                OutsideShadow(shape: shape)
+                VisualEffect()
+                    .clipShape(shape)
+                    .overlay(shape.strokeBorder(Color.white.opacity(0.18), lineWidth: 1))
+            }
         }
     }
 }
@@ -620,4 +638,23 @@ struct VisualEffect: NSViewRepresentable {
     }
 
     func updateNSView(_ nsView: NSVisualEffectView, context: Context) {}
+}
+
+/// A soft shadow drawn only outside the shape, so it never darkens the glass on top.
+private struct OutsideShadow<S: Shape>: View {
+    let shape: S
+
+    var body: some View {
+        shape
+            .fill(Color.black.opacity(0.28))
+            .blur(radius: 14)
+            .offset(y: 6)
+            .mask(
+                ZStack {
+                    Rectangle().padding(-60)
+                    shape.blendMode(.destinationOut)
+                }
+                .compositingGroup()
+            )
+    }
 }

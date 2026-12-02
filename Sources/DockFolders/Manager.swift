@@ -517,7 +517,7 @@ private struct HoverPermissionBanner: View {
         VStack(alignment: .leading, spacing: 6) {
             Label("Hover needs permission", systemImage: "hand.raised")
                 .font(.callout.weight(.semibold))
-            Text("Turn on “Dock Folders Hover” under Accessibility. After an update, switch it off and on again.")
+            Text("Turn on “Dock Folders Hover” under Accessibility. If it's already on, switch it off and on again.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -566,7 +566,7 @@ struct HoverSettings: View {
                         }
                     }
                     if model.hoverTrusted == false {
-                        Text("Turn on “Dock Folders Hover” in System Settings → Privacy & Security → Accessibility. Because Dock Folders is signed locally, macOS forgets this after every update: then switch it off and on again.")
+                        Text("Turn on “Dock Folders Hover” in System Settings → Privacy & Security → Accessibility. Because Dock Folders is signed locally, macOS forgets this when the hover helper is updated (not on every update): then switch it off and on again.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
