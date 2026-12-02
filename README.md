@@ -66,6 +66,6 @@ Then open Dock Folders. It updates your folders in the Dock to the new version b
 - Folders are saved in `~/Library/Application Support/DockFolders/folders.json`. Each app is stored with its path and bundle ID, so a folder finds an app again after it is renamed or moved.
 - **Add to Dock** turns each folder into a small launcher app in `~/Applications/Dock Folders/`. The launcher is a copy of this app with its own bundle ID, name and a generated 3×3 icon. It is signed ad-hoc and added to the Dock's `persistent-apps` (the Dock restarts briefly, once).
 - Launchers are rebuilt in place, keeping their path, so the Dock tile stays valid: icon and app changes don't restart the Dock. Only renaming a folder does (**Update Dock**). If an icon ever looks out of date, use **File → Restart Dock**.
-- Launchers stay running in the background (without a Dock dot), so clicking a folder opens it instantly. Clicking it again, Esc or clicking elsewhere hides it.
+- Launchers stay running in the background (without a Dock dot), so clicking a folder opens it instantly. Clicking it again, Esc or clicking elsewhere hides it. A folder that hasn't been opened for 10 minutes quits to free its memory; the next click then starts it again (a fraction of a second slower).
 
 The screenshots in `docs/` are drawn from the app's own views with stock macOS apps: `"build/Dock Folders.app/Contents/MacOS/DockFolders" --render-screenshots docs`.

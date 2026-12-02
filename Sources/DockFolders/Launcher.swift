@@ -7,6 +7,14 @@ final class LauncherDelegate: NSObject, NSApplicationDelegate {
     /// Passed when the manager pre-starts a launcher: start hidden, show nothing.
     static let backgroundArgument = "--background"
 
+    /// How long a hidden launcher stays running before it quits to free memory.
+    /// Override for testing: `defaults write <launcher bundle ID> DFIdleQuitSeconds -int 5`.
+    private static var idleQuitDelay: TimeInterval {
+        let custom = UserDefaults.standard.double(forKey: "DFIdleQuitSeconds")
+        return custom > 0 ? custom : 10 * 60
+    }
+    private var idleQuit: DispatchWorkItem?
+
     private let folderID: String
     private var window: FolderWindow?
     private var model: PopupModel?
@@ -21,7 +29,10 @@ final class LauncherDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         didLaunch = true
-        if CommandLine.arguments.contains(Self.backgroundArgument) && justAdded.isEmpty { return }
+        if CommandLine.arguments.contains(Self.backgroundArgument) && justAdded.isEmpty {
+            scheduleIdleQuit()
+            return
+        }
         show()
     }
 
@@ -68,7 +79,20 @@ final class LauncherDelegate: NSObject, NSApplicationDelegate {
         iconQueue.async { try? Installer.install(folder, fromLauncher: true) }
     }
 
+    /// Quits after a while hidden; any show cancels it.
+    private func scheduleIdleQuit() {
+        idleQuit?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard self?.window == nil else { return }
+            NSApp.terminate(nil)
+        }
+        idleQuit = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.idleQuitDelay, execute: work)
+    }
+
     private func show() {
+        idleQuit?.cancel()
+        idleQuit = nil
         let folder = currentFolder()
         let placement = Placement.current()
         let model = PopupModel(
@@ -118,6 +142,7 @@ final class LauncherDelegate: NSObject, NSApplicationDelegate {
         if let clickMonitor { NSEvent.removeMonitor(clickMonitor) }
         clickMonitor = nil
         NSApp.hide(nil)  // hands focus back to the previous app
+        scheduleIdleQuit()
     }
 
     // MARK: Actions
