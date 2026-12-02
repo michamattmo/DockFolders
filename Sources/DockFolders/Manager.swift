@@ -23,6 +23,11 @@ struct ManagerApp: App {
                     .help("Use this if a folder icon in the Dock still looks old")
             }
         }
+
+        Settings {
+            HoverSettings()
+                .environmentObject(model)
+        }
     }
 }
 
@@ -42,15 +47,67 @@ final class ManagerModel: ObservableObject {
     private let dockQueue = DispatchQueue(label: "dockfolders.dock", qos: .userInitiated)
     private var pendingRefresh: [UUID: DispatchWorkItem] = [:]
 
+    // MARK: Hover
+
+    @Published var hoverEnabled = UserDefaults.standard.bool(forKey: Hover.enabledKey) {
+        didSet {
+            guard hoverEnabled != oldValue else { return }
+            UserDefaults.standard.set(hoverEnabled, forKey: Hover.enabledKey)
+            if hoverEnabled {
+                runDockWork { try Hover.install() }
+            } else {
+                runDockWork { Hover.uninstall() }
+            }
+        }
+    }
+    @Published var hoverDelay: Double = {
+        let value = UserDefaults.standard.double(forKey: Hover.delayKey)
+        return value > 0 ? value : Hover.defaultDelay
+    }() {
+        didSet { UserDefaults.standard.set(hoverDelay, forKey: Hover.delayKey) }
+    }
+    /// Nil until the helper has reported whether it has Accessibility permission.
+    @Published private(set) var hoverTrusted: Bool?
+    @Published private(set) var hoverRunning = false
+    private var hoverStatusTimer: Timer?
+
     init() {
         folders = Self.loadHealed()
         selection = folders.first?.id
         refreshDockState()
         updateOutdatedLaunchers()
+        startHover()
+    }
+
+    /// Keeps the hover helper installed, current and running while hover is on.
+    private func startHover() {
+        guard hoverEnabled else { return }
+        if Hover.isOutdated || !Hover.isInstalled || !Hover.isRunning {
+            dockQueue.async {
+                do { try Hover.install() } catch {
+                    DispatchQueue.main.async { self.errorMessage = "Couldn't start hover: \(error.localizedDescription)" }
+                }
+            }
+        }
+        refreshHoverStatus()
+        hoverStatusTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
+            self?.refreshHoverStatus()
+        }
+    }
+
+    func refreshHoverStatus() {
+        hoverRunning = Hover.isRunning
+        hoverTrusted = hoverEnabled ? Hover.isTrusted : nil
+        if hoverEnabled && hoverStatusTimer == nil {
+            hoverStatusTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
+                self?.refreshHoverStatus()
+            }
+        }
     }
 
     /// In-memory folders for rendering screenshots; nothing is read from or saved to disk.
     init(demo: [DockFolder], selection: UUID?) {
+        hoverEnabled = false
         folders = demo
         self.selection = selection
         inDock = Set(demo.map(\.id))
@@ -193,6 +250,7 @@ final class ManagerModel: ObservableObject {
                 self.busy = false
                 if case .failure(let error) = result { self.errorMessage = error.localizedDescription }
                 self.refreshDockState()
+                self.refreshHoverStatus()
             }
         }
     }
@@ -221,6 +279,12 @@ struct ContentView: View {
                     .tag(folder.id)
                 }
                 .onMove { model.folders.move(fromOffsets: $0, toOffset: $1) }
+            }
+            .safeAreaInset(edge: .bottom) {
+                if model.hoverEnabled && model.hoverTrusted == false {
+                    HoverPermissionBanner()
+                        .padding(10)
+                }
             }
             .navigationSplitViewColumnWidth(min: 200, ideal: 230)
             .toolbar {
@@ -444,5 +508,76 @@ private struct AppRow: View {
             .help("Remove from folder")
         }
         .padding(.vertical, 2)
+    }
+}
+
+/// Explains how to give the hover helper Accessibility permission.
+private struct HoverPermissionBanner: View {
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Label("Hover needs permission", systemImage: "hand.raised")
+                .font(.callout.weight(.semibold))
+            Text("Turn on “Dock Folders Hover” under Accessibility. After an update, switch it off and on again.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            Button("Open Accessibility Settings") { Hover.openAccessibilitySettings() }
+                .controlSize(.small)
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: 10).fill(Color.orange.opacity(0.15)))
+    }
+}
+
+/// Dock Folders → Settings… (⌘,)
+struct HoverSettings: View {
+    @EnvironmentObject private var model: ManagerModel
+
+    var body: some View {
+        Form {
+            Section {
+                Toggle("Open folders when the mouse rests on them in the Dock", isOn: $model.hoverEnabled)
+                    .disabled(model.busy)
+                LabeledContent("Delay") {
+                    HStack {
+                        Slider(value: $model.hoverDelay, in: 0.1...1.0, step: 0.05)
+                            .frame(width: 180)
+                        Text(String(format: "%.2f s", model.hoverDelay))
+                            .monospacedDigit()
+                            .frame(width: 50, alignment: .trailing)
+                    }
+                }
+                .disabled(!model.hoverEnabled)
+            } footer: {
+                Text("A folder opened by hovering doesn't take focus from the app you're in. Click into it to type to filter. Clicking the Dock icon works as before.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            if model.hoverEnabled {
+                Section("Status") {
+                    LabeledContent("Hover helper", value: model.busy ? "Starting…" : (model.hoverRunning ? "Running" : "Not running"))
+                    LabeledContent("Accessibility permission") {
+                        switch model.hoverTrusted {
+                        case true?: Label("Granted", systemImage: "checkmark.circle.fill").foregroundStyle(.green)
+                        case false?: Label("Needed", systemImage: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                        case nil: Text("Checking…").foregroundStyle(.secondary)
+                        }
+                    }
+                    if model.hoverTrusted == false {
+                        Text("Turn on “Dock Folders Hover” in System Settings → Privacy & Security → Accessibility. Because Dock Folders is signed locally, macOS forgets this after every update: then switch it off and on again.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Button("Open Accessibility Settings") { Hover.openAccessibilitySettings() }
+                    }
+                }
+            }
+        }
+        .formStyle(.grouped)
+        .frame(width: 520)
+        .fixedSize(horizontal: false, vertical: true)
+        .onAppear { model.refreshHoverStatus() }
     }
 }

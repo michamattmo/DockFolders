@@ -47,14 +47,14 @@ enum Installer {
     }
 
     /// The installed manager app that launchers are copied from (never a launcher itself).
-    private static var managerURL: URL? {
+    static var managerURL: URL? {
         let candidates = [NSWorkspace.shared.urlForApplication(withBundleIdentifier: managerBundleID), Bundle.main.bundleURL]
         return candidates.compactMap { $0 }.first { url in
             url.pathExtension == "app" && Bundle(url: url)?.object(forInfoDictionaryKey: folderKey) == nil
         }
     }
 
-    private static func build(of bundle: URL) -> String? {
+    static func build(of bundle: URL) -> String? {
         NSDictionary(contentsOf: bundle.appendingPathComponent("Contents/Info.plist"))?["CFBundleVersion"] as? String
     }
 

@@ -29,8 +29,15 @@ if arguments.count >= 3, arguments[1] == "--render-screenshots" {
     exit(ok ? 0 : 1)
 }
 
-// The same binary runs in two roles: folder launchers carry a folder ID in their Info.plist.
-if let folderID = Bundle.main.object(forInfoDictionaryKey: Installer.folderKey) as? String {
+// The same binary runs in three roles: the hover helper, folder launchers (with a folder ID in
+// their Info.plist), and the manager.
+if Bundle.main.object(forInfoDictionaryKey: Hover.roleKey) as? String == Hover.role {
+    let app = NSApplication.shared
+    let agent = HoverAgent()
+    app.delegate = agent
+    app.setActivationPolicy(.accessory)
+    app.run()
+} else if let folderID = Bundle.main.object(forInfoDictionaryKey: Installer.folderKey) as? String {
     let app = NSApplication.shared
     let delegate = LauncherDelegate(folderID: folderID)
     app.delegate = delegate

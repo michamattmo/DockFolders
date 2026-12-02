@@ -6,6 +6,8 @@ import SwiftUI
 final class LauncherDelegate: NSObject, NSApplicationDelegate {
     /// Passed when the manager pre-starts a launcher: start hidden, show nothing.
     static let backgroundArgument = "--background"
+    /// Passed when the hover helper starts a launcher: show without taking focus.
+    static let hoverArgument = "--hover"
 
     /// How long a hidden launcher stays running before it quits to free memory.
     /// Override for testing: `defaults write <launcher bundle ID> DFIdleQuitSeconds -int 5`.
@@ -18,10 +20,16 @@ final class LauncherDelegate: NSObject, NSApplicationDelegate {
     private let folderID: String
     private var window: FolderWindow?
     private var model: PopupModel?
+    private var placement: Placement?
     private var clickMonitor: Any?
     private var justAdded: Set<String> = []
     private var didLaunch = false
     private let iconQueue = DispatchQueue(label: "dockfolders.launcher.icon")
+
+    /// Shown by hovering: no focus, and it closes when the mouse moves away.
+    private var hoverMode = false
+    private var hoverTimer: Timer?
+    private var outsideSince: Date?
 
     init(folderID: String) {
         self.folderID = folderID
@@ -29,21 +37,41 @@ final class LauncherDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         didLaunch = true
-        if CommandLine.arguments.contains(Self.backgroundArgument) && justAdded.isEmpty {
+        DistributedNotificationCenter.default().addObserver(
+            self, selector: #selector(hoverShow(_:)), name: Hover.showNotification, object: nil)
+
+        let arguments = CommandLine.arguments
+        if arguments.contains(Self.hoverArgument) && justAdded.isEmpty {
+            show(hover: true)
+        } else if arguments.contains(Self.backgroundArgument) && justAdded.isEmpty {
             scheduleIdleQuit()
-            return
+        } else {
+            show(hover: false)
         }
-        show()
     }
 
-    /// Clicking the Dock tile of the running launcher toggles the folder.
+    /// Clicking the Dock tile: opens the folder, or closes it. A folder that is open because of
+    /// hovering is kept open and focused instead, since the click was aimed at it.
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        if window?.isVisible == true { dismiss() } else { show() }
+        if window?.isVisible == true {
+            if hoverMode { pin() } else { dismiss() }
+        } else {
+            show(hover: false)
+        }
         return false
     }
 
     func applicationDidResignActive(_ notification: Notification) {
-        dismiss()
+        if !hoverMode { dismiss() }
+    }
+
+    @objc private func hoverShow(_ notification: Notification) {
+        let target = notification.object as? String
+        if target == Bundle.main.bundleIdentifier {
+            show(hover: true)
+        } else if hoverMode {
+            dismiss()  // another folder is being hovered
+        }
     }
 
     /// Apps dropped onto the folder's Dock tile arrive here (before launch finishes on a cold start).
@@ -56,7 +84,7 @@ final class LauncherDelegate: NSObject, NSApplicationDelegate {
             if !folder.contains(path: path) { folder.apps.append(AppRef(path: path)) }
         }
         save(folder)
-        if didLaunch { show() }
+        if didLaunch { rebuildWindow(hover: false) }
     }
 
     // MARK: Showing and hiding
@@ -90,11 +118,21 @@ final class LauncherDelegate: NSObject, NSApplicationDelegate {
         DispatchQueue.main.asyncAfter(deadline: .now() + Self.idleQuitDelay, execute: work)
     }
 
-    private func show() {
+    /// Shows the folder. If it is already showing, a click pins it; a hover leaves it alone.
+    private func show(hover: Bool) {
+        if window?.isVisible == true {
+            if !hover && hoverMode { pin() }
+            return
+        }
+        rebuildWindow(hover: hover)
+    }
+
+    private func rebuildWindow(hover: Bool) {
         idleQuit?.cancel()
         idleQuit = nil
         let folder = currentFolder()
         let placement = Placement.current()
+        self.placement = placement
         let model = PopupModel(
             name: folder?.name ?? "Folder not found",
             refs: folder?.apps ?? [],
@@ -106,7 +144,7 @@ final class LauncherDelegate: NSObject, NSApplicationDelegate {
         model.onDismiss = { [weak self] in self?.dismiss() }
         self.model = model
 
-        let hosting = NSHostingView(rootView: FolderPopover(model: model, anchor: placement.anchor))
+        let hosting = FirstMouseHostingView(rootView: FolderPopover(model: model, anchor: placement.anchor))
         let size = hosting.fittingSize
         hosting.sizingOptions = []  // measured first; then keep the size fixed while filtering
         hosting.frame = NSRect(origin: .zero, size: size)
@@ -115,33 +153,95 @@ final class LauncherDelegate: NSObject, NSApplicationDelegate {
         let window = FolderWindow(contentRect: NSRect(origin: placement.origin(for: size), size: size))
         window.contentView = hosting
         window.onKey = { [weak model] event in model?.handle(event) ?? false }
-        window.makeKeyAndOrderFront(nil)
+        window.onBecomeKey = { [weak self] in self?.endHoverMode() }  // clicked into it
         self.window = window
 
-        if #available(macOS 14.0, *) {
-            NSApp.activate()
+        hoverMode = hover
+        if hover {
+            window.orderFrontRegardless()  // visible, but the current app keeps focus
+            startHoverTracking()
         } else {
-            NSApp.activate(ignoringOtherApps: true)
+            window.makeKeyAndOrderFront(nil)
+            activate()
         }
 
-        // Safety net in case activation is refused: any click in another app closes the folder.
+        // Any click outside the folder (and its Dock icon) closes it.
         if clickMonitor == nil {
             clickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
-                self?.dismiss()
+                guard let self, !self.isInSafeZone(NSEvent.mouseLocation) else { return }
+                self.dismiss()
             }
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { window.invalidateShadow() }
     }
 
+    private func activate() {
+        if #available(macOS 14.0, *) {
+            NSApp.activate()
+        } else {
+            NSApp.activate(ignoringOtherApps: true)
+        }
+    }
+
+    /// Turns a hover-opened folder into a normal one: focused, and it stays open.
+    private func pin() {
+        endHoverMode()
+        window?.makeKeyAndOrderFront(nil)
+        activate()
+    }
+
+    private func endHoverMode() {
+        hoverMode = false
+        hoverTimer?.invalidate()
+        hoverTimer = nil
+        outsideSince = nil
+    }
+
+    private func startHoverTracking() {
+        hoverTimer?.invalidate()
+        outsideSince = nil
+        hoverTimer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in
+            guard let self, self.hoverMode else { return }
+            if self.isInSafeZone(NSEvent.mouseLocation) {
+                self.outsideSince = nil
+            } else if let since = self.outsideSince {
+                if Date().timeIntervalSince(since) > 0.4 { self.dismiss() }
+            } else {
+                self.outsideSince = Date()
+            }
+        }
+    }
+
+    /// The popup plus the strip between it and its Dock icon, so the mouse can travel from the
+    /// icon up into the folder without closing it.
+    private func isInSafeZone(_ point: NSPoint) -> Bool {
+        guard let frame = window?.frame, let placement else { return false }
+        if NSMouseInRect(point, frame.insetBy(dx: -12, dy: -12), false) { return true }
+        let half: CGFloat = 45
+        let screen = placement.screen
+        let corridor: NSRect
+        switch placement.edge {
+        case "left":
+            corridor = NSRect(x: screen.minX, y: placement.mouse.y - half, width: frame.minX - screen.minX, height: half * 2)
+        case "right":
+            corridor = NSRect(x: frame.maxX, y: placement.mouse.y - half, width: screen.maxX - frame.maxX, height: half * 2)
+        default:
+            corridor = NSRect(x: placement.mouse.x - half, y: screen.minY, width: half * 2, height: frame.minY - screen.minY)
+        }
+        return NSMouseInRect(point, corridor, false)
+    }
+
     private func dismiss() {
         guard window != nil else { return }
+        let wasHover = hoverMode
+        endHoverMode()
         window?.orderOut(nil)
         window = nil
         model = nil
         justAdded = []
         if let clickMonitor { NSEvent.removeMonitor(clickMonitor) }
         clickMonitor = nil
-        NSApp.hide(nil)  // hands focus back to the previous app
+        if !wasHover { NSApp.hide(nil) }  // hands focus back to the previous app
         scheduleIdleQuit()
     }
 
@@ -158,7 +258,7 @@ final class LauncherDelegate: NSObject, NSApplicationDelegate {
         guard var folder = currentFolder() else { return }
         folder.apps.removeAll { $0 == item.ref }
         save(folder)
-        show()
+        rebuildWindow(hover: hoverMode)
     }
 
     private func openManager() {
@@ -168,25 +268,45 @@ final class LauncherDelegate: NSObject, NSApplicationDelegate {
     }
 }
 
-final class FolderWindow: NSWindow {
+/// A panel that can show without activating its app, so hovering never steals focus.
+final class FolderWindow: NSPanel {
     /// Key handler; returns true when the key was used.
     var onKey: ((NSEvent) -> Bool)?
+    var onBecomeKey: (() -> Void)?
 
     init(contentRect: NSRect) {
-        super.init(contentRect: contentRect, styleMask: [.borderless], backing: .buffered, defer: false)
+        super.init(contentRect: contentRect, styleMask: [.borderless, .nonactivatingPanel],
+                   backing: .buffered, defer: false)
         isOpaque = false
         backgroundColor = .clear
         hasShadow = true
         level = .popUpMenu
+        hidesOnDeactivate = false
+        becomesKeyOnlyIfNeeded = false
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
         isReleasedWhenClosed = false
     }
 
     override var canBecomeKey: Bool { true }
 
+    override func becomeKey() {
+        super.becomeKey()
+        onBecomeKey?()
+    }
+
     override func keyDown(with event: NSEvent) {
         if onKey?(event) != true { super.keyDown(with: event) }
     }
+}
+
+/// Lets the first click on an app work even when the folder isn't focused (hover mode).
+final class FirstMouseHostingView<Content: View>: NSHostingView<Content> {
+    required init(rootView: Content) { super.init(rootView: rootView) }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("not used") }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 }
 
 /// State of an open folder popup, including type-to-filter and keyboard selection.
@@ -282,12 +402,14 @@ final class PopupModel: ObservableObject {
 struct Placement {
     let mouse: NSPoint
     let visible: NSRect
+    let screen: NSRect
     let edge: String
 
     static func current() -> Placement {
         let mouse = NSEvent.mouseLocation
         let screen = NSScreen.screens.first { NSMouseInRect(mouse, $0.frame, false) } ?? NSScreen.main
-        return Placement(mouse: mouse, visible: screen?.visibleFrame ?? .zero, edge: Dock.orientation)
+        return Placement(mouse: mouse, visible: screen?.visibleFrame ?? .zero,
+                         screen: screen?.frame ?? .zero, edge: Dock.orientation)
     }
 
     var anchor: UnitPoint {

@@ -43,6 +43,8 @@ Open **Dock Folders** from `/Applications` or Spotlight. Because you built it yo
 
 Later, you can also drop an app from Finder straight onto a folder in the Dock. The folder's icon updates by itself.
 
+**Open on hover (optional):** in **Dock Folders → Settings…** (⌘,), turn on *Open folders when the mouse rests on them in the Dock*. This installs a small helper, **Dock Folders Hover**, that starts at login. It needs Accessibility permission: turn it on in System Settings → Privacy & Security → Accessibility (Settings has a button for this). Because the app is signed locally, macOS forgets this permission after every update; then switch it off and on again. A folder opened by hovering doesn't take focus from your app; click into it to type.
+
 **In the popup:** type to filter, use the arrow keys and Return to open an app, Esc to close. Right-click an app to show it in Finder, quit it or remove it from the folder. A dot under an app means it's running.
 
 ### Updating
@@ -67,5 +69,7 @@ Then open Dock Folders. It updates your folders in the Dock to the new version b
 - **Add to Dock** turns each folder into a small launcher app in `~/Applications/Dock Folders/`. The launcher is a copy of this app with its own bundle ID, name and a generated 3×3 icon. It is signed ad-hoc and added to the Dock's `persistent-apps` (the Dock restarts briefly, once).
 - Launchers are rebuilt in place, keeping their path, so the Dock tile stays valid: icon and app changes don't restart the Dock. Only renaming a folder does (**Update Dock**). If an icon ever looks out of date, use **File → Restart Dock**.
 - Launchers stay running in the background (without a Dock dot), so clicking a folder opens it instantly. Clicking it again, Esc or clicking elsewhere hides it. A folder that hasn't been opened for 10 minutes quits to free its memory; the next click then starts it again (a fraction of a second slower).
+
+- Hover: the helper polls the mouse 10 times a second and, only when it's near the Dock, asks Accessibility which Dock icon is under it. After the delay, it tells that folder to show (a distributed notification, or starting it). Hover-opened folders close when the mouse leaves both the popup and the strip down to its Dock icon. The helper runs from `~/Library/LaunchAgents/local.dockfolders.hover.plist`; turning hover off removes it.
 
 The screenshots in `docs/` are drawn from the app's own views with stock macOS apps: `"build/Dock Folders.app/Contents/MacOS/DockFolders" --render-screenshots docs`.
